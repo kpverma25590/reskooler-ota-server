@@ -39,7 +39,7 @@ app.get('/api/manifest', (req, res) => {
   const expoConfig = JSON.parse(fs.readFileSync(path.join(releasePath, 'expoConfig.json'), 'utf8'));
 
   const platformMeta = metadata.fileMetadata[platform];
-  const baseUrl = `https://ota.reskooler.com/bundles/${runtimeVersion}/${latest}`;
+  const baseUrl = `https://api.reskooler.com/bundles/${runtimeVersion}/${latest}`;
 
   const bundleBuffer = fs.readFileSync(path.join(releasePath, platformMeta.bundle));
   const bundleHash = toBase64Url(crypto.createHash('sha256').update(bundleBuffer).digest());
