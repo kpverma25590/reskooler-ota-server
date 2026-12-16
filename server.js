@@ -1,164 +1,27 @@
-const express = require('express');
-const cors = require('cors');
-const fs = require('fs');
-const path = require('path');
-const crypto = require('crypto');
+// Run from the app's project folder:  node publish-update.mjs
+import { execSync } from 'node:child_process';
+import { writeFileSync } from 'node:fs';
 
-const app = express();
-app.disable('x-powered-by');
-app.use(cors());
+const HOST = 'u899590244@YOUR-SERVER-IP'; // change: IP from hPanel > SSH Access
+const PORT = 65002; // SSH port shown in hPanel > SSH Access
+const SERVER_DIR = '/home/u899590244/ota-data'; // UPDATES_DIR is SERVER_DIR/updates
 
-const updatesRoot = path.join(__dirname, 'updates');
-if (!fs.existsSync(updatesRoot)) {
-  fs.mkdirSync(updatesRoot, { recursive: true });
-}
+const run = (cmd) => execSync(cmd, { stdio: 'inherit' });
 
-// Bundles immutable hote hain (har update ka naya timestamp folder hota hai)
-// Isliye CDN / browser ko 1 saal tak cache karne dein taaki origin server par zero load pade
-app.use(
-  '/bundles',
-  express.static(updatesRoot, {
-    maxAge: '365d',
-    immutable: true,
-    etag: true
-  })
-);
+run('npx expo export');
 
-function toBase64Url(buffer) {
-  return buffer.toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-}
+const config = execSync('npx expo config --type public --json', { encoding: 'utf8' });
+const { runtimeVersion } = JSON.parse(config);
+if (typeof runtimeVersion !== 'string') throw new Error('runtimeVersion must be a string');
+writeFileSync('dist/expoConfig.json', config);
 
-// RAM Cache: runtimeVersion -> { updateId, manifestJsonString, noUpdateBody }
-const manifestCache = new Map();
+const stamp = Date.now(); // milliseconds: the server uses it as the release date
+const incoming = `${SERVER_DIR}/incoming/${stamp}`;
+const target = `${SERVER_DIR}/updates/${runtimeVersion}`;
 
-function getCachedRelease(runtimeVersion) {
-  if (manifestCache.has(runtimeVersion)) {
-    return manifestCache.get(runtimeVersion);
-  }
+// Upload outside "updates" first, so phones never see a half-uploaded update
+run(`ssh -p ${PORT} ${HOST} "mkdir -p ${SERVER_DIR}/incoming ${target}"`);
+run(`scp -P ${PORT} -r dist ${HOST}:${incoming}`);
+run(`ssh -p ${PORT} ${HOST} "mv ${incoming} ${target}/${stamp}"`);
 
-  const versionDir = path.join(updatesRoot, runtimeVersion);
-  if (!fs.existsSync(versionDir)) {
-    manifestCache.set(runtimeVersion, null);
-    return null;
-  }
-
-  const releases = fs
-    .readdirSync(versionDir)
-    .filter((name) => fs.statSync(path.join(versionDir, name)).isDirectory())
-    .sort()
-    .reverse();
-
-  const latest = releases[0];
-  if (!latest) {
-    manifestCache.set(runtimeVersion, null);
-    return null;
-  }
-
-  const releasePath = path.join(versionDir, latest);
-  const metadata = JSON.parse(fs.readFileSync(path.join(releasePath, 'metadata.json'), 'utf8'));
-  const expoConfig = JSON.parse(fs.readFileSync(path.join(releasePath, 'expoConfig.json'), 'utf8'));
-
-  const hashHex = crypto.createHash('sha256').update(`${runtimeVersion}-${latest}`).digest('hex');
-  const updateId = `${hashHex.slice(0, 8)}-${hashHex.slice(8, 12)}-4${hashHex.slice(13, 16)}-a${hashHex.slice(17, 20)}-${hashHex.slice(20, 32)}`;
-
-  const platforms = {};
-  for (const platform of Object.keys(metadata.fileMetadata || {})) {
-    const platformMeta = metadata.fileMetadata[platform];
-    const baseUrl = `https://api.reskooler.com/bundles/${runtimeVersion}/${latest}`;
-
-    const bundleBuffer = fs.readFileSync(path.join(releasePath, platformMeta.bundle));
-    const bundleHash = toBase64Url(crypto.createHash('sha256').update(bundleBuffer).digest());
-
-    const assets = (platformMeta.assets || []).map((asset) => {
-      const assetBuffer = fs.readFileSync(path.join(releasePath, asset.path));
-      return {
-        hash: toBase64Url(crypto.createHash('sha256').update(assetBuffer).digest()),
-        key: path.basename(asset.path),
-        contentType: asset.ext === 'png' ? 'image/png' : 'application/octet-stream',
-        fileExtension: `.${asset.ext}`,
-        url: `${baseUrl}/${asset.path}`
-      };
-    });
-
-    const manifest = {
-      id: updateId,
-      createdAt: new Date(Number(latest)).toISOString(),
-      runtimeVersion,
-      launchAsset: {
-        hash: bundleHash,
-        key: path.basename(platformMeta.bundle),
-        contentType: 'application/javascript',
-        url: `${baseUrl}/${platformMeta.bundle}`
-      },
-      assets,
-      metadata: {},
-      extra: { expoClient: expoConfig }
-    };
-
-    platforms[platform] = JSON.stringify(manifest);
-  }
-
-  const cachedEntry = { updateId, platforms };
-  manifestCache.set(runtimeVersion, cachedEntry);
-  return cachedEntry;
-}
-
-const NO_UPDATE_BOUNDARY = '----ReskoolerNoUpdateBoundary';
-const NO_UPDATE_PAYLOAD =
-  `--${NO_UPDATE_BOUNDARY}\r\n` +
-  `Content-Disposition: form-data; name="directive"\r\n` +
-  `Content-Type: application/json\r\n\r\n` +
-  `${JSON.stringify({ type: 'noUpdateAvailable' })}\r\n` +
-  `--${NO_UPDATE_BOUNDARY}--\r\n`;
-
-function sendNoUpdate(res) {
-  res.setHeader('expo-protocol-version', '1');
-  res.setHeader('expo-sfv-version', '0');
-  res.setHeader('cache-control', 'private, max-age=0');
-  res.setHeader('content-type', `multipart/mixed; boundary=${NO_UPDATE_BOUNDARY}`);
-  return res.send(NO_UPDATE_PAYLOAD);
-}
-
-app.get('/', (req, res) => {
-  res.json({
-    status: 'active',
-    service: 'Reskooler Custom OTA Server',
-    cachedVersions: Array.from(manifestCache.keys())
-  });
-});
-
-app.get('/api/manifest', (req, res) => {
-  const platform = req.headers['expo-platform'] || 'android';
-  const runtimeVersion = req.headers['expo-runtime-version'];
-  const currentUpdateId = req.headers['expo-current-update-id'];
-
-  if (!runtimeVersion) {
-    return res.status(400).json({ error: 'Missing expo-runtime-version header' });
-  }
-
-  const release = getCachedRelease(runtimeVersion);
-  if (!release || !release.platforms[platform]) {
-    return sendNoUpdate(res);
-  }
-
-  if (currentUpdateId && currentUpdateId === release.updateId) {
-    return sendNoUpdate(res);
-  }
-
-  const boundary = '----ReskoolerManifestBoundary';
-  res.setHeader('expo-protocol-version', '1');
-  res.setHeader('expo-sfv-version', '0');
-  res.setHeader('cache-control', 'private, max-age=0');
-  res.setHeader('content-type', `multipart/mixed; boundary=${boundary}`);
-
-  return res.send(
-    `--${boundary}\r\n` +
-    `Content-Disposition: form-data; name="manifest"\r\n` +
-    `Content-Type: application/json\r\n\r\n` +
-    `${release.platforms[platform]}\r\n` +
-    `--${boundary}--\r\n`
-  );
-});
-
-const PORT = process.env.PORT || 3000;
-app.listen(PORT, () => console.log(`Reskooler High-Scale OTA Server running on ${PORT}`));
+console.log(`Published ${stamp} for runtime ${runtimeVersion}`);
